@@ -974,11 +974,12 @@ def main():
 
     # 정기 스케줄 실행 시 국내 증시 공휴일(휴장일) 자동 스킵 방어 로직
     if "--skip-if-holiday" in sys.argv:
-        today_kst = datetime.datetime.now(KST).strftime("%Y-%m-%d")
+        now_kst = datetime.datetime.now(KST)
+        today_kst = now_kst.strftime("%Y-%m-%d")
         kospi_check = fetch_kr_index("KOSPI", "코스피 (KOSPI)", "유가증권")
         traded_date = kospi_check.get("local_traded_date", "")
         if traded_date and traded_date != today_kst:
-            logger.info(f"📅 한국 증시 휴장일 감지 (최근 거래일: {traded_date}, 오늘: {today_kst}) — 발송을 건너뜁니다.")
+            logger.info(f"📅 한국 증시 휴장일 감지 (최근 거래일: {traded_date}, 기준일: {today_kst}) — 발송을 건너뜁니다.")
             return
 
     kr_data = collect_kr_market_data()
@@ -992,7 +993,9 @@ def main():
 
     sent = send_kr_briefing_to_telegram(output_png, kr_data, ai_data)
     if sent and ("--broadcast" in sys.argv or os.getenv("BROADCAST_ALL", "").lower() in ("1", "true", "yes")):
+        from schedule_guard import mark_sent
         from data_collector import mark_earnings_reported
+        mark_sent("kr")
         kr_earnings = kr_data.get("earnings_calls_raw") or []
         if kr_earnings:
             mark_earnings_reported(kr_earnings, market="kr")
