@@ -1,18 +1,35 @@
 name: US Macro Daily & Weekly Bot
 
 on:
+  # [백업 안전망 크론] 메인 정시 트리거는 Google Apps Script(workflow_dispatch)가 담당하며,
+  # 아래 GitHub 크론은 정시 발송 이후 +17분 시점에 백업으로만 대기합니다.
+  # 이미 발송되었거나 허용 시간대를 벗어나 지연 실행된 경우 schedule_guard.py가 5초 내 자동 스킵합니다.
   schedule:
-    - cron: '40 21 * * 1-5' # 화~토 06:40 KST 미국 증시 데일리 브리핑
-    - cron: '10 7 * * 1-5'  # 월~금 16:10 KST 한국 증시 마감 브리핑 (삼성전자·SK하이닉스)
-    - cron: '30 10 * * 0'   # 일요일 19:30 KST 주간 특징주 & 캘린더
-    - cron: '0 12 * * 6'    # 토요일 21:00 KST 주말 신규 구독자 동기화
-    - cron: '0 12 * * 1'    # 월요일 21:00 KST 월요일 신규 구독자 동기화
+    - cron: '57 21 * * 1-5' # 화~토 06:57 KST 미국 증시 브리핑 (백업)
+    - cron: '27 7 * * 1-5'  # 월~금 16:27 KST 한국 증시 브리핑 (백업)
+    - cron: '47 10 * * 0'   # 일요일 19:47 KST 주간 특징주 & 캘린더 (백업)
+    - cron: '17 12 * * 1,6' # 월·토 21:17 KST 신규 구독자 동기화 (백업)
   workflow_dispatch:
     inputs:
       mode:
         description: '실행할 종류 (daily, kr, weekly, sync)'
         required: true
         default: 'daily'
+        type: choice
+        options:
+          - daily
+          - kr
+          - weekly
+          - sync
+      force:
+        description: '중복 발송 잠금 및 휴장일 체크 무시하고 강제 발송'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: briefing-pipeline
+  cancel-in-progress: false
 
 jobs:
   run-briefing:
@@ -33,39 +50,83 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Install Fonts & Packages (Briefing Mode)
-        if: github.event.schedule != '0 12 * * 6' && github.event.schedule != '0 12 * * 1' && inputs.mode != 'sync'
+      - name: Resolve Mode & Preflight Guard
+        id: guard
         run: |
-          sudo apt-get update && sudo apt-get install -y fonts-noto-cjk fonts-noto-color-emoji
-          pip install -r requirements.txt
-          playwright install --with-deps chromium
-
-      - name: Install Lightweight Packages (Subscriber Sync Mode)
-        if: github.event.schedule == '0 12 * * 6' || github.event.schedule == '0 12 * * 1' || inputs.mode == 'sync'
-        run: |
-          pip install requests python-dotenv
-
-      - name: Run Briefing or Subscriber Sync
-        run: |
-          if [ "${{ github.event.schedule }}" = "0 12 * * 6" ] || [ "${{ github.event.schedule }}" = "0 12 * * 1" ] || [ "${{ inputs.mode }}" = "sync" ]; then
-            python subscriber_manager.py --sync-only
-          elif [ "${{ github.event.schedule }}" = "10 7 * * 1-5" ] || [ "${{ inputs.mode }}" = "kr" ]; then
-            if [ "${{ github.event_name }}" = "schedule" ]; then
-              python kr_briefing.py --broadcast --skip-if-holiday
-            else
-              python kr_briefing.py --broadcast
-            fi
-          elif [ "${{ github.event.schedule }}" = "30 10 * * 0" ] || [ "${{ inputs.mode }}" = "weekly" ]; then
-            python weekly_featured.py --broadcast
-            python weekly_calendar.py --broadcast
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            MODE="${{ inputs.mode }}"
+          elif [ "${{ github.event.schedule }}" = "17 12 * * 1,6" ]; then
+            MODE="sync"
+          elif [ "${{ github.event.schedule }}" = "27 7 * * 1-5" ]; then
+            MODE="kr"
+          elif [ "${{ github.event.schedule }}" = "47 10 * * 0" ]; then
+            MODE="weekly"
           else
-            python main.py --broadcast
+            MODE="daily"
+          fi
+          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
+
+          FORCE_FLAG=""
+          if [ "${{ inputs.force }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python schedule_guard.py check --mode "$MODE" --event "${{ github.event_name }}" $FORCE_FLAG
+
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        if: steps.guard.outputs.should_run == 'true' && steps.guard.outputs.mode != 'sync'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-ubuntu-${{ hashFiles('requirements.txt') }}
+
+      - name: Install Fonts & Packages (Briefing Mode)
+        if: steps.guard.outputs.should_run == 'true' && steps.guard.outputs.mode != 'sync'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk fonts-noto-color-emoji
+          pip install -q -r requirements.txt
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+            playwright install-deps chromium
+          else
+            playwright install --with-deps chromium
           fi
 
-      - name: Sync Subscribers & Reported Earnings State
-        if: always()
+      - name: Install Lightweight Packages (Subscriber Sync Mode)
+        if: steps.guard.outputs.should_run == 'true' && steps.guard.outputs.mode == 'sync'
+        run: |
+          pip install -q requests python-dotenv
+
+      - name: Run Briefing or Subscriber Sync
+        if: steps.guard.outputs.should_run == 'true'
+        run: |
+          case "${{ steps.guard.outputs.mode }}" in
+            sync)
+              python subscriber_manager.py --sync-only
+              ;;
+            kr)
+              if [ "${{ inputs.force }}" = "true" ]; then
+                python kr_briefing.py --broadcast
+              else
+                python kr_briefing.py --broadcast --skip-if-holiday
+              fi
+              ;;
+            weekly)
+              python weekly_featured.py --broadcast
+              python weekly_calendar.py --broadcast
+              ;;
+            *)
+              python main.py --broadcast
+              ;;
+          esac
+
+      - name: Sync Bot State (Subscribers, Earnings, Sent Log)
+        if: always() && steps.guard.outputs.should_run == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add subscribers.json reported_earnings.json
-          git diff --staged --quiet || (git commit -m "chore: sync subscribers and reported earnings state" && git push)
+          git add subscribers.json reported_earnings.json sent_log.json
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: sync bot state (${{ steps.guard.outputs.mode }})"
+            git pull --rebase origin main || true
+            git push
+          fi
