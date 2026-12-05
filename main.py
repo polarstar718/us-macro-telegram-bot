@@ -66,6 +66,8 @@ def main():
     if sent:
         logger.info("✅ 텔레그램 발송이 완료되었습니다!")
         if "--broadcast" in sys.argv or os.getenv("BROADCAST_ALL", "").lower() in ("1", "true", "yes"):
+            from schedule_guard import mark_sent
+            mark_sent("daily")
             reported_items = list(market_data.get("earnings_calls_raw") or [])
             after_items = (market_data.get("after_market") or {}).get("items") or []
             for a_item in after_items:
