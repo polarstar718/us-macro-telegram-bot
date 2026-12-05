@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -771,7 +772,10 @@ def main():
     render_weekly_calendar_image(data, dates, output_png)
 
     # 4. 텔레그램 발송
-    send_calendar_to_telegram(output_png, data, dates)
+    sent = send_calendar_to_telegram(output_png, data, dates)
+    if sent and ("--broadcast" in sys.argv or os.getenv("BROADCAST_ALL", "").lower() in ("1", "true", "yes")):
+        from schedule_guard import mark_sent
+        mark_sent("weekly")
 
     logger.info("==========================================")
     logger.info(f"🎉 위클리 캘린더 완료! 결과: {os.path.abspath(output_png)}")
