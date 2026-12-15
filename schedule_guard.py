@@ -56,7 +56,7 @@ def save_sent_log(data):
 
 def is_already_sent(mode, now_kst=None):
     """해당 주기(오늘/이번 주)에 이미 발송 완료되었는지 확인"""
-    if mode == "sync":
+    if mode in ("sync", "healthcheck"):
         return False
     log = load_sent_log()
     period_key = get_period_key(mode, now_kst)
@@ -148,12 +148,12 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_check = sub.add_parser("check", help="Preflight check before running briefing")
-    p_check.add_argument("--mode", required=True, choices=["daily", "kr", "weekly", "sync"])
+    p_check.add_argument("--mode", required=True, choices=["daily", "kr", "weekly", "sync", "healthcheck"])
     p_check.add_argument("--event", default="workflow_dispatch")
     p_check.add_argument("--force", action="store_true")
 
     p_mark = sub.add_parser("mark", help="Mark mode as sent for current period")
-    p_mark.add_argument("--mode", required=True, choices=["daily", "kr", "weekly", "sync"])
+    p_mark.add_argument("--mode", required=True, choices=["daily", "kr", "weekly", "sync", "healthcheck"])
 
     args = parser.parse_args()
     if args.cmd == "check":
