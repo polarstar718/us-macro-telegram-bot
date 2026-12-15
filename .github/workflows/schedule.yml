@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: '실행할 종류 (daily, kr, weekly, sync)'
+        description: '실행할 종류 (daily, kr, weekly, sync, healthcheck)'
         required: true
         default: 'daily'
         type: choice
@@ -21,6 +21,7 @@ on:
           - kr
           - weekly
           - sync
+          - healthcheck
       force:
         description: '중복 발송 잠금 및 휴장일 체크 무시하고 강제 발송'
         required: false
@@ -72,24 +73,30 @@ jobs:
           fi
           python schedule_guard.py check --mode "$MODE" --event "${{ github.event_name }}" $FORCE_FLAG
 
-      - name: Cache Playwright Chromium
+      - name: Install Python Packages & Detect Playwright Version
+        id: pip-install
+        if: steps.guard.outputs.should_run == 'true' && steps.guard.outputs.mode != 'sync'
+        run: |
+          pip install -q -r requirements.txt
+          PW_VER=$(python -c "import importlib.metadata; print(importlib.metadata.version('playwright'))")
+          echo "Detected Playwright version: ${PW_VER}"
+          echo "pw_version=${PW_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium (Version-Locked)
         id: playwright-cache
         if: steps.guard.outputs.should_run == 'true' && steps.guard.outputs.mode != 'sync'
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-chromium-ubuntu-${{ hashFiles('requirements.txt') }}
+          key: playwright-chromium-ubuntu-${{ steps.pip-install.outputs.pw_version }}
 
-      - name: Install Fonts & Packages (Briefing Mode)
+      - name: Install Fonts & Ensure Playwright Chromium Ready
         if: steps.guard.outputs.should_run == 'true' && steps.guard.outputs.mode != 'sync'
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk fonts-noto-color-emoji
-          pip install -q -r requirements.txt
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
-            playwright install-deps chromium
-          else
-            playwright install --with-deps chromium
-          fi
+          # playwright install은 멱등(idempotent)하므로 캐시에 정확한 리비전이 있으면 다운로드를 즉시 건너뛰고,
+          # 업그레이드·누락 시에만 필요한 Chromium 리비전을 자동 복구합니다.
+          playwright install --with-deps chromium
 
       - name: Install Lightweight Packages (Subscriber Sync Mode)
         if: steps.guard.outputs.should_run == 'true' && steps.guard.outputs.mode == 'sync'
@@ -102,6 +109,9 @@ jobs:
           case "${{ steps.guard.outputs.mode }}" in
             sync)
               python subscriber_manager.py --sync-only
+              ;;
+            healthcheck)
+              python -c "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); b = p.chromium.launch(); page = b.new_page(); page.set_content('<h1>OK</h1>'); b.close(); p.stop(); print('Playwright Chromium healthcheck PASSED!')"
               ;;
             kr)
               if [ "${{ inputs.force }}" = "true" ]; then
@@ -120,7 +130,7 @@ jobs:
           esac
 
       - name: Sync Bot State (Subscribers, Earnings, Sent Log)
-        if: always() && steps.guard.outputs.should_run == 'true'
+        if: always() && steps.guard.outputs.should_run == 'true' && steps.guard.outputs.mode != 'healthcheck'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -130,3 +140,26 @@ jobs:
             git pull --rebase origin main || true
             git push
           fi
+
+      - name: Notify Admin on Failure
+        if: failure()
+        run: |
+          python - << 'EOF'
+          import os, urllib.request, urllib.parse, json
+          token = os.getenv("TELEGRAM_BOT_TOKEN")
+          chat_id = os.getenv("TELEGRAM_CHAT_ID", "8688277883")
+          mode = "${{ steps.guard.outputs.mode }}"
+          run_url = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          if token and chat_id:
+              msg = f"⚠️ [브리핑 자동 발송 오류 알림]\n• 모드: {mode}\n• 이벤트: ${{ github.event_name }}\n• 로그 확인: {run_url}"
+              data = json.dumps({"chat_id": chat_id, "text": msg}).encode("utf-8")
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{token}/sendMessage",
+                  data=data,
+                  headers={"Content-Type": "application/json"},
+              )
+              try:
+                  urllib.request.urlopen(req, timeout=10)
+              except Exception as e:
+                  print("Admin alert failed:", e)
+          EOF
